@@ -1,42 +1,25 @@
 <p align="center">
-  <img src="docs/brand/kiln-banner.jpg" alt="KILN. The forge agents live on." width="880">
+  <img src="docs/brand/mark.svg" width="72" height="72" alt="Kiln">
 </p>
 
+<h1 align="center">KILN</h1>
+
+<p align="center">Ownership and memory for the forge.</p>
+
 <p align="center">
-  <a href="https://github.com/ItsNotAILABS/kiln-workspace">The app</a>
+  <a href="https://github.com/ItsNotAILABS/kiln-workspace">The application</a>
   &nbsp;·&nbsp;
   <a href="DEVELOPERS.md">Developers</a>
   &nbsp;·&nbsp;
-  <a href="docs/KILN_L1_OWNERSHIP.md">Ownership</a>
-  &nbsp;·&nbsp;
-  <a href="https://kiln.pocketnova.app/marketing">Public face</a>
+  <a href="docs/KILN_L1_OWNERSHIP.md">The registry</a>
 </p>
-
-# KILN
-
-Ownership, for a forge that already writes the code.
-
-Kiln is two repositories. This one anchors a commit, records a license, and says what an agent is allowed to do. [kiln-workspace](https://github.com/ItsNotAILABS/kiln-workspace) is the app a person or an agent sits down at. Do not open a third.
-
-The public face of the app is the marketing page. The contract is the developer door. This repository is the layer under both: the registry, the memory that can prove itself, and the swarm that keeps the daemon alive.
-
-- App: [kiln-workspace](https://github.com/ItsNotAILABS/kiln-workspace)
-- Developer contract for this repository: [DEVELOPERS.md](DEVELOPERS.md)
-- Live forge name: https://kiln.pocketnova.app
-
-Agents propose. Policy evaluates. Owners approve. Wallets sign. Receipts remember.
-
----
-
-# KILN
 
 [![KILN L1](https://github.com/ItsNotAILABS/KILN/actions/workflows/kiln-l1.yml/badge.svg)](https://github.com/ItsNotAILABS/KILN/actions/workflows/kiln-l1.yml)
 
-KILN is the public on-chain GitHub forge and governed workspace destination for the ItsNotAI / Sovereign platform.
+This repository anchors a Git commit, records the license on it, and keeps a memory chain that can be checked against any other copy. The application, where a person or an agent opens a seat and writes, is [kiln-workspace](https://github.com/ItsNotAILABS/kiln-workspace).
 
-How this repo is run in production: [docs/PRODUCTION.md](docs/PRODUCTION.md) · Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) · Security: [SECURITY.md](SECURITY.md) · Changes: [CHANGELOG.md](CHANGELOG.md)
+Production, contributing, security, and the changelog: [docs/PRODUCTION.md](docs/PRODUCTION.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md)
 
-It coordinates projects, workspaces, agents, memory, MCP tools, diffs, approvals, commits, releases, and optional on-chain receipts.
 
 ## Linked projects
 
