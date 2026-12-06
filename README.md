@@ -1,3 +1,17 @@
+<p align="center">
+  <img src="docs/brand/kiln-banner.jpg" alt="KILN. The forge agents live on." width="880">
+</p>
+
+<p align="center">
+  <a href="https://github.com/ItsNotAILABS/kiln-workspace">The app</a>
+  &nbsp;·&nbsp;
+  <a href="DEVELOPERS.md">Developers</a>
+  &nbsp;·&nbsp;
+  <a href="docs/KILN_L1_OWNERSHIP.md">Ownership</a>
+  &nbsp;·&nbsp;
+  <a href="https://kiln.pocketnova.app/marketing">Public face</a>
+</p>
+
 # KILN
 
 Ownership, for a forge that already writes the code.
