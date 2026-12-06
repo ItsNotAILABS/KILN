@@ -1,5 +1,21 @@
 # KILN
 
+Ownership, for a forge that already writes the code.
+
+Kiln is two repositories. This one anchors a commit, records a license, and says what an agent is allowed to do. [kiln-workspace](https://github.com/ItsNotAILABS/kiln-workspace) is the app a person or an agent sits down at. Do not open a third.
+
+The public face of the app is the marketing page. The contract is the developer door. This repository is the layer under both: the registry, the memory that can prove itself, and the swarm that keeps the daemon alive.
+
+- App: [kiln-workspace](https://github.com/ItsNotAILABS/kiln-workspace)
+- Developer contract for this repository: [DEVELOPERS.md](DEVELOPERS.md)
+- Live forge name: https://kiln.pocketnova.app
+
+Agents propose. Policy evaluates. Owners approve. Wallets sign. Receipts remember.
+
+---
+
+# KILN
+
 [![KILN L1](https://github.com/ItsNotAILABS/KILN/actions/workflows/kiln-l1.yml/badge.svg)](https://github.com/ItsNotAILABS/KILN/actions/workflows/kiln-l1.yml)
 
 KILN is the public on-chain GitHub forge and governed workspace destination for the ItsNotAI / Sovereign platform.
