@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 64 64" role="img" aria-label="Kiln">
+  <rect width="64" height="64" rx="14" fill="#101113"/>
+  <path d="M15 49 V31.2 C15 20.6 22.6 13 32 13 s17 7.6 17 18.2 V49" fill="none" stroke="#c6a36a" stroke-width="2.4" stroke-linecap="square"/>
+  <path d="M24 49 V34.2 C24 29.2 27.5 25.6 32 25.6 s8 3.6 8 8.6 V49 Z" fill="#c6a36a"/>
+</svg>
