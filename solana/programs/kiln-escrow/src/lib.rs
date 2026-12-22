@@ -9,7 +9,14 @@
 //! over exactly that message. The chain never sees file bytes: it sees the
 //! 32-byte manifest id the signer attested to.
 //!
-//! UNAUDITED. Local validator only. See docs/KILN_ESCROW.md.
+//! Release is a separate permissionless instruction so callers can bundle
+//! `[Ed25519Verify, submit_receipt, release]` in one atomic transaction when
+//! `challenge_window == 0` (zero delay for honest payouts), or enforce a
+//! post-receipt dispute window when `challenge_window > 0`. The payer can also
+//! dispute an accepted job before release, and the job's arbiter resolves it
+//! to either the worker or the payer.
+//!
+//! UNAUDITED. Local/devnet only. See docs/KILN_ESCROW.md.
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::ed25519_program;
 use anchor_lang::solana_program::sysvar::instructions::{
@@ -31,6 +38,7 @@ pub const STATUS_DELIVERED: u8 = 2;
 pub const STATUS_RELEASED: u8 = 3;
 pub const STATUS_REFUNDED: u8 = 4;
 pub const STATUS_CANCELLED: u8 = 5;
+pub const STATUS_DISPUTED: u8 = 6;
 
 /// The exact bytes the receipt signer signs.
 pub fn receipt_message(job: &Pubkey, manifest_id: &[u8; 32]) -> Vec<u8> {
@@ -62,8 +70,8 @@ pub fn verify_receipt_precompile(
             continue;
         }
         let d = &ix.data;
-        if d.len() < 2 || d[0] != 1 {
-            continue; // exactly one signature per receipt instruction
+        if d.len() < 16 || d[0] != 1 || d[1] != 0 {
+            continue; // require a well-formed 1-signature receipt instruction
         }
         let sig_off = read_u16(d, 2)? as usize;
         let sig_ix = read_u16(d, 4)?;
@@ -94,6 +102,7 @@ pub mod kiln_escrow {
     pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
         let c = &mut ctx.accounts.config;
         c.admin = ctx.accounts.admin.key();
+        c.default_arbiter = ctx.accounts.admin.key();
         c.paused = false;
         c.bump = ctx.bumps.config;
         Ok(())
@@ -105,14 +114,24 @@ pub mod kiln_escrow {
         Ok(())
     }
 
+    pub fn set_default_arbiter(ctx: Context<AdminOnly>, arbiter: Pubkey) -> Result<()> {
+        require!(arbiter != Pubkey::default(), EscrowError::InvalidParties);
+        ctx.accounts.config.default_arbiter = arbiter;
+        emit!(DefaultArbiterChanged { arbiter });
+        Ok(())
+    }
+
     /// Payer opens a job and funds the vault. `receipt_signer` is the key
     /// whose signature over the delivery receipt allows release.
     /// `expected_manifest` may be all zeros and bound later by the payer.
+    /// `challenge_window` is seconds after receipt submission during which the
+    /// payer may dispute before `release` unlocks (0 = immediate atomic release).
     pub fn open_job(
         ctx: Context<OpenJob>,
         job_id: u64,
         amount: u64,
         deadline: i64,
+        challenge_window: u64,
         expected_manifest: [u8; 32],
     ) -> Result<()> {
         require!(!ctx.accounts.config.paused, EscrowError::Paused);
@@ -122,7 +141,16 @@ pub mod kiln_escrow {
         let payer = ctx.accounts.payer.key();
         let worker = ctx.accounts.worker.key();
         let signer = ctx.accounts.receipt_signer.key();
-        require!(worker != payer, EscrowError::InvalidParties);
+        let arbiter_in = ctx.accounts.arbiter.key();
+        let arbiter = if arbiter_in == Pubkey::default() {
+            ctx.accounts.config.default_arbiter
+        } else {
+            arbiter_in
+        };
+        require!(
+            worker != payer && worker != Pubkey::default() && signer != Pubkey::default() && arbiter != Pubkey::default(),
+            EscrowError::InvalidParties
+        );
 
         let j = &mut ctx.accounts.job;
         j.bump = ctx.bumps.job;
@@ -130,13 +158,16 @@ pub mod kiln_escrow {
         j.payer = payer;
         j.worker = worker;
         j.receipt_signer = signer;
+        j.arbiter = arbiter;
         j.mint = ctx.accounts.mint.key();
         j.amount = amount;
         j.deadline = deadline;
+        j.challenge_window = challenge_window;
         j.expected_manifest = expected_manifest;
         j.manifest_id = [0u8; 32];
         j.status = STATUS_OPEN;
         j.opened_at = now;
+        j.delivered_at = 0;
 
         token::transfer_checked(
             CpiContext::new(
@@ -151,7 +182,7 @@ pub mod kiln_escrow {
             amount,
             ctx.accounts.mint.decimals,
         )?;
-        emit!(JobOpened { job: j.key(), payer, worker, amount, deadline });
+        emit!(JobOpened { job: j.key(), payer, worker, amount, deadline, challenge_window });
         Ok(())
     }
 
@@ -159,6 +190,7 @@ pub mod kiln_escrow {
     pub fn bind_manifest(ctx: Context<PayerJob>, manifest_id: [u8; 32]) -> Result<()> {
         let j = &mut ctx.accounts.job;
         require!(j.status == STATUS_OPEN || j.status == STATUS_ACCEPTED, EscrowError::BadState);
+        require!(Clock::get()?.unix_timestamp < j.deadline, EscrowError::DeadlinePassed);
         require!(j.expected_manifest == [0u8; 32], EscrowError::ManifestAlreadyBound);
         require!(manifest_id != [0u8; 32], EscrowError::ManifestMismatch);
         j.expected_manifest = manifest_id;
@@ -175,11 +207,27 @@ pub mod kiln_escrow {
         Ok(())
     }
 
-    /// Payer cancels while the worker has not accepted; funds return.
-    pub fn cancel_before_accept(ctx: Context<SettleToPayer>) -> Result<()> {
+    /// Payer (must sign) cancels while the worker has not accepted; funds return.
+    /// Still allowed while paused so funds cannot be trapped.
+    pub fn cancel_before_accept(ctx: Context<CancelBeforeAccept>) -> Result<()> {
         let j = &ctx.accounts.job;
         require!(j.status == STATUS_OPEN, EscrowError::AlreadyAccepted);
-        settle_to_payer(ctx, STATUS_CANCELLED)
+        let amount = ctx.accounts.vault.amount;
+        let seeds: &[&[u8]] = &[JOB_SEED, j.payer.as_ref(), &j.job_id.to_le_bytes(), &[j.bump]];
+        transfer_and_close_vault(
+            &ctx.accounts.token_program,
+            &ctx.accounts.vault,
+            &ctx.accounts.mint,
+            &ctx.accounts.payer_tokens,
+            &ctx.accounts.job,
+            &ctx.accounts.payer.to_account_info(),
+            seeds,
+            amount,
+        )?;
+        let j = &mut ctx.accounts.job;
+        j.status = STATUS_CANCELLED;
+        emit!(JobSettledToPayer { job: j.key(), amount, status: STATUS_CANCELLED });
+        Ok(())
     }
 
     /// Record a delivery receipt. Permissionless caller: authority comes
@@ -189,48 +237,43 @@ pub mod kiln_escrow {
         require!(!ctx.accounts.config.paused, EscrowError::Paused);
         let j = &ctx.accounts.job;
         require!(j.status == STATUS_ACCEPTED, EscrowError::BadState);
-        require!(Clock::get()?.unix_timestamp < j.deadline, EscrowError::DeadlinePassed);
+        let now = Clock::get()?.unix_timestamp;
+        require!(now < j.deadline, EscrowError::DeadlinePassed);
         require!(j.expected_manifest != [0u8; 32], EscrowError::ManifestNotBound);
         require!(manifest_id == j.expected_manifest, EscrowError::ManifestMismatch);
         let msg = receipt_message(&j.key(), &manifest_id);
         verify_receipt_precompile(&ctx.accounts.instructions, &j.receipt_signer, &msg)?;
         let j = &mut ctx.accounts.job;
         j.manifest_id = manifest_id;
+        j.delivered_at = now;
         j.status = STATUS_DELIVERED;
         emit!(ReceiptSubmitted { job: j.key(), manifest_id });
         Ok(())
     }
 
-    /// Pay the worker. Only possible after a verified receipt.
+    /// Pay the worker. Permissionless once delivered and past any challenge_window.
+    /// When `challenge_window == 0`, callers can bundle `submit_receipt` + `release`
+    /// in the same transaction for immediate atomic settlement.
     pub fn release(ctx: Context<Release>) -> Result<()> {
         require!(!ctx.accounts.config.paused, EscrowError::Paused);
         let j = &ctx.accounts.job;
         require!(j.status == STATUS_DELIVERED, EscrowError::NoReceipt);
+        if j.challenge_window > 0 {
+            let unlock = j.delivered_at.saturating_add(j.challenge_window as i64);
+            require!(Clock::get()?.unix_timestamp >= unlock, EscrowError::ChallengeWindowActive);
+        }
         let amount = ctx.accounts.vault.amount;
         let seeds: &[&[u8]] = &[JOB_SEED, j.payer.as_ref(), &j.job_id.to_le_bytes(), &[j.bump]];
-        token::transfer_checked(
-            CpiContext::new_with_signer(
-                ctx.accounts.token_program.to_account_info(),
-                TransferChecked {
-                    from: ctx.accounts.vault.to_account_info(),
-                    mint: ctx.accounts.mint.to_account_info(),
-                    to: ctx.accounts.worker_tokens.to_account_info(),
-                    authority: ctx.accounts.job.to_account_info(),
-                },
-                &[seeds],
-            ),
+        transfer_and_close_vault(
+            &ctx.accounts.token_program,
+            &ctx.accounts.vault,
+            &ctx.accounts.mint,
+            &ctx.accounts.worker_tokens,
+            &ctx.accounts.job,
+            &ctx.accounts.payer.to_account_info(),
+            seeds,
             amount,
-            ctx.accounts.mint.decimals,
         )?;
-        token::close_account(CpiContext::new_with_signer(
-            ctx.accounts.token_program.to_account_info(),
-            CloseAccount {
-                account: ctx.accounts.vault.to_account_info(),
-                destination: ctx.accounts.payer.to_account_info(),
-                authority: ctx.accounts.job.to_account_info(),
-            },
-            &[seeds],
-        ))?;
         let j = &mut ctx.accounts.job;
         j.status = STATUS_RELEASED;
         emit!(JobReleased { job: j.key(), amount });
@@ -239,6 +282,7 @@ pub mod kiln_escrow {
 
     /// After the deadline, with no verified receipt, anyone may return the
     /// funds to the payer (they can only go to the payer's token account).
+    /// Still allowed while paused.
     pub fn refund_after_deadline(ctx: Context<SettleToPayer>) -> Result<()> {
         let j = &ctx.accounts.job;
         require!(
@@ -246,40 +290,103 @@ pub mod kiln_escrow {
             EscrowError::BadState
         );
         require!(Clock::get()?.unix_timestamp >= j.deadline, EscrowError::DeadlineNotPassed);
-        settle_to_payer(ctx, STATUS_REFUNDED)
+        let amount = ctx.accounts.vault.amount;
+        let seeds: &[&[u8]] = &[JOB_SEED, j.payer.as_ref(), &j.job_id.to_le_bytes(), &[j.bump]];
+        transfer_and_close_vault(
+            &ctx.accounts.token_program,
+            &ctx.accounts.vault,
+            &ctx.accounts.mint,
+            &ctx.accounts.payer_tokens,
+            &ctx.accounts.job,
+            &ctx.accounts.payer.to_account_info(),
+            seeds,
+            amount,
+        )?;
+        let j = &mut ctx.accounts.job;
+        j.status = STATUS_REFUNDED;
+        emit!(JobSettledToPayer { job: j.key(), amount, status: STATUS_REFUNDED });
+        Ok(())
+    }
+
+    /// Payer disputes before release: either while the job is `accepted`, or
+    /// while `delivered` inside its `challenge_window`. Freezes funds until the
+    /// job's arbiter calls `resolve_dispute`.
+    pub fn dispute_job(ctx: Context<PayerJob>) -> Result<()> {
+        let j = &mut ctx.accounts.job;
+        let now = Clock::get()?.unix_timestamp;
+        if j.status == STATUS_ACCEPTED {
+            // Payer may dispute an accepted job before settlement.
+        } else if j.status == STATUS_DELIVERED {
+            let unlock = j.delivered_at.saturating_add(j.challenge_window as i64);
+            require!(j.challenge_window > 0 && now < unlock, EscrowError::ChallengeWindowExpired);
+        } else {
+            return err!(EscrowError::BadState);
+        }
+        j.status = STATUS_DISPUTED;
+        emit!(JobDisputed { job: j.key() });
+        Ok(())
+    }
+
+    /// Arbiter resolves a disputed job to the worker (`pay_worker = true`) or
+    /// back to the payer (`pay_worker = false`). Allowed while paused so
+    /// disputed funds cannot be trapped.
+    pub fn resolve_dispute(ctx: Context<ResolveDispute>, pay_worker: bool) -> Result<()> {
+        let j = &ctx.accounts.job;
+        require!(j.status == STATUS_DISPUTED, EscrowError::BadState);
+        let amount = ctx.accounts.vault.amount;
+        let seeds: &[&[u8]] = &[JOB_SEED, j.payer.as_ref(), &j.job_id.to_le_bytes(), &[j.bump]];
+        let dest = if pay_worker { &ctx.accounts.worker_tokens } else { &ctx.accounts.payer_tokens };
+        transfer_and_close_vault(
+            &ctx.accounts.token_program,
+            &ctx.accounts.vault,
+            &ctx.accounts.mint,
+            dest,
+            &ctx.accounts.job,
+            &ctx.accounts.payer.to_account_info(),
+            seeds,
+            amount,
+        )?;
+        let j = &mut ctx.accounts.job;
+        j.status = if pay_worker { STATUS_RELEASED } else { STATUS_REFUNDED };
+        emit!(DisputeResolved { job: j.key(), pay_worker, amount });
+        Ok(())
     }
 }
 
-fn settle_to_payer(ctx: Context<SettleToPayer>, new_status: u8) -> Result<()> {
-    let j = &ctx.accounts.job;
-    let amount = ctx.accounts.vault.amount;
-    let seeds: &[&[u8]] = &[JOB_SEED, j.payer.as_ref(), &j.job_id.to_le_bytes(), &[j.bump]];
+#[allow(clippy::too_many_arguments)]
+fn transfer_and_close_vault<'info>(
+    token_program: &Program<'info, Token>,
+    vault: &Account<'info, TokenAccount>,
+    mint: &Account<'info, Mint>,
+    dest_tokens: &Account<'info, TokenAccount>,
+    job: &Account<'info, Job>,
+    rent_destination: &AccountInfo<'info>,
+    seeds: &[&[u8]],
+    amount: u64,
+) -> Result<()> {
     token::transfer_checked(
         CpiContext::new_with_signer(
-            ctx.accounts.token_program.to_account_info(),
+            token_program.to_account_info(),
             TransferChecked {
-                from: ctx.accounts.vault.to_account_info(),
-                mint: ctx.accounts.mint.to_account_info(),
-                to: ctx.accounts.payer_tokens.to_account_info(),
-                authority: ctx.accounts.job.to_account_info(),
+                from: vault.to_account_info(),
+                mint: mint.to_account_info(),
+                to: dest_tokens.to_account_info(),
+                authority: job.to_account_info(),
             },
             &[seeds],
         ),
         amount,
-        ctx.accounts.mint.decimals,
+        mint.decimals,
     )?;
     token::close_account(CpiContext::new_with_signer(
-        ctx.accounts.token_program.to_account_info(),
+        token_program.to_account_info(),
         CloseAccount {
-            account: ctx.accounts.vault.to_account_info(),
-            destination: ctx.accounts.payer.to_account_info(),
-            authority: ctx.accounts.job.to_account_info(),
+            account: vault.to_account_info(),
+            destination: rent_destination.clone(),
+            authority: job.to_account_info(),
         },
         &[seeds],
     ))?;
-    let j = &mut ctx.accounts.job;
-    j.status = new_status;
-    emit!(JobSettledToPayer { job: j.key(), amount, status: new_status });
     Ok(())
 }
 
@@ -287,6 +394,7 @@ fn settle_to_payer(ctx: Context<SettleToPayer>, new_status: u8) -> Result<()> {
 #[derive(InitSpace)]
 pub struct Config {
     pub admin: Pubkey,
+    pub default_arbiter: Pubkey,
     pub paused: bool,
     pub bump: u8,
 }
@@ -299,13 +407,16 @@ pub struct Job {
     pub payer: Pubkey,
     pub worker: Pubkey,
     pub receipt_signer: Pubkey,
+    pub arbiter: Pubkey,
     pub mint: Pubkey,
     pub amount: u64,
     pub deadline: i64,
+    pub challenge_window: u64,
     pub expected_manifest: [u8; 32],
     pub manifest_id: [u8; 32],
     pub status: u8,
     pub opened_at: i64,
+    pub delivered_at: i64,
 }
 
 #[derive(Accounts)]
@@ -333,6 +444,8 @@ pub struct OpenJob<'info> {
     pub worker: UncheckedAccount<'info>,
     /// CHECK: receipt signer identity, recorded only
     pub receipt_signer: UncheckedAccount<'info>,
+    /// CHECK: arbiter identity (if default pubkey, falls back to config.default_arbiter)
+    pub arbiter: UncheckedAccount<'info>,
     pub mint: Account<'info, Mint>,
     #[account(seeds = [CONFIG_SEED], bump = config.bump)]
     pub config: Account<'info, Config>,
@@ -409,6 +522,28 @@ pub struct Release<'info> {
 }
 
 #[derive(Accounts)]
+pub struct CancelBeforeAccept<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [JOB_SEED, payer.key().as_ref(), &job.job_id.to_le_bytes()], bump = job.bump,
+        has_one = payer @ EscrowError::Unauthorized
+    )]
+    pub job: Box<Account<'info, Job>>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(
+        mut,
+        associated_token::mint = mint, associated_token::authority = job,
+        constraint = mint.key() == job.mint @ EscrowError::WrongMint
+    )]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, token::mint = job.mint, token::authority = job.payer)]
+    pub payer_tokens: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
+#[derive(Accounts)]
 pub struct SettleToPayer<'info> {
     #[account(mut, seeds = [JOB_SEED, job.payer.as_ref(), &job.job_id.to_le_bytes()], bump = job.bump)]
     pub job: Box<Account<'info, Job>>,
@@ -426,10 +561,37 @@ pub struct SettleToPayer<'info> {
     pub token_program: Program<'info, Token>,
 }
 
+#[derive(Accounts)]
+pub struct ResolveDispute<'info> {
+    pub arbiter: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [JOB_SEED, job.payer.as_ref(), &job.job_id.to_le_bytes()], bump = job.bump,
+        has_one = arbiter @ EscrowError::Unauthorized
+    )]
+    pub job: Box<Account<'info, Job>>,
+    #[account(mut, address = job.payer)]
+    pub payer: SystemAccount<'info>,
+    pub mint: Box<Account<'info, Mint>>,
+    #[account(
+        mut,
+        associated_token::mint = mint, associated_token::authority = job,
+        constraint = mint.key() == job.mint @ EscrowError::WrongMint
+    )]
+    pub vault: Box<Account<'info, TokenAccount>>,
+    #[account(mut, token::mint = job.mint, token::authority = job.worker)]
+    pub worker_tokens: Box<Account<'info, TokenAccount>>,
+    #[account(mut, token::mint = job.mint, token::authority = job.payer)]
+    pub payer_tokens: Box<Account<'info, TokenAccount>>,
+    pub token_program: Program<'info, Token>,
+}
+
 #[event]
 pub struct PauseChanged { pub paused: bool }
 #[event]
-pub struct JobOpened { pub job: Pubkey, pub payer: Pubkey, pub worker: Pubkey, pub amount: u64, pub deadline: i64 }
+pub struct DefaultArbiterChanged { pub arbiter: Pubkey }
+#[event]
+pub struct JobOpened { pub job: Pubkey, pub payer: Pubkey, pub worker: Pubkey, pub amount: u64, pub deadline: i64, pub challenge_window: u64 }
 #[event]
 pub struct JobAccepted { pub job: Pubkey }
 #[event]
@@ -438,6 +600,10 @@ pub struct ReceiptSubmitted { pub job: Pubkey, pub manifest_id: [u8; 32] }
 pub struct JobReleased { pub job: Pubkey, pub amount: u64 }
 #[event]
 pub struct JobSettledToPayer { pub job: Pubkey, pub amount: u64, pub status: u8 }
+#[event]
+pub struct JobDisputed { pub job: Pubkey }
+#[event]
+pub struct DisputeResolved { pub job: Pubkey, pub pay_worker: bool, pub amount: u64 }
 
 #[error_code]
 pub enum EscrowError {
@@ -447,7 +613,7 @@ pub enum EscrowError {
     InvalidAmount,
     #[msg("Deadline must be in the future")]
     InvalidDeadline,
-    #[msg("Payer and worker must differ")]
+    #[msg("Invalid job parties")]
     InvalidParties,
     #[msg("Job is not in the required state")]
     BadState,
@@ -473,4 +639,8 @@ pub enum EscrowError {
     BadReceiptInstruction,
     #[msg("Wrong mint")]
     WrongMint,
+    #[msg("Challenge window is still active")]
+    ChallengeWindowActive,
+    #[msg("Challenge window has expired or is not enabled")]
+    ChallengeWindowExpired,
 }

@@ -11,7 +11,7 @@ import {
   JobError, openEscrowJob, escrowJobAction, getEscrowJob, listEscrowJobs, initEscrow, setEscrowPaused,
 } from "./escrow-jobs.mjs";
 
-const ACTIONS = new Set(["bind", "accept", "settle", "release", "refund", "cancel"]);
+const ACTIONS = new Set(["bind", "accept", "settle", "release", "refund", "cancel", "dispute", "resolve"]);
 
 export async function handleEscrowJobsApi(req, res, path, url, dir, { send, readBody }) {
   if (path !== "/v1/jobs" && !path.startsWith("/v1/jobs/")) return false;

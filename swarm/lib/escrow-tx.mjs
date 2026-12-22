@@ -1,10 +1,10 @@
 /**
  * escrow-tx.mjs — dependency-free Solana transaction building for the
- * KILN receipt-gated escrow (legacy message format, node:crypto only).
+ * KILN receipt-gated escrow (legacy and v0 versioned messages, node:crypto only).
  *
  * - base58 via transfer-identity.mjs
  * - PDA derivation (findProgramAddress) with an ed25519 on-curve check
- * - legacy transaction compile + multi-signer signing
+ * - legacy and v0 versioned transaction compile + multi-signer signing
  * - JSON-RPC helper that refuses mainnet
  */
 import { createHash } from "node:crypto";
@@ -25,7 +25,6 @@ export function sha256(...parts) {
 // ---- ed25519 on-curve check (for PDA derivation) ----
 const P = (1n << 255n) - 19n;
 const D = (() => {
-  // d = -121665 / 121666 mod P
   const inv = modpow(121666n, P - 2n, P);
   return mod(-121665n * inv, P);
 })();
@@ -48,7 +47,6 @@ export function isOnCurve(bytes) {
   const y2 = (y * y) % P;
   const u = mod(y2 - 1n, P);
   const v = mod(D * y2 + 1n, P);
-  // x = u * v^3 * (u * v^7)^((p-5)/8)
   const v3 = (v * v % P) * v % P;
   const v7 = (v3 * v3 % P) * v % P;
   let x = u * v3 % P * modpow(u * v7 % P, (P - 5n) / 8n, P) % P;
@@ -89,14 +87,11 @@ export function compactU16(n) {
   }
 }
 
-/**
- * Compile a legacy message.
- * instructions: [{ programId, keys: [{ pubkey, signer, writable }], data }]
- */
-export function compileMessage({ feePayer, instructions, recentBlockhash }) {
+function buildStaticKeys({ feePayer, instructions, exclude = new Set() }) {
   const meta = new Map();
   const order = [];
   const touch = (pubkey, signer, writable) => {
+    if (exclude.has(pubkey) && !signer) return;
     if (!meta.has(pubkey)) { meta.set(pubkey, { signer: false, writable: false }); order.push(pubkey); }
     const m = meta.get(pubkey);
     m.signer = m.signer || signer;
@@ -119,6 +114,15 @@ export function compileMessage({ feePayer, instructions, recentBlockhash }) {
   const numSigners = keys.filter((k) => meta.get(k).signer).length;
   const numRoSigned = keys.filter((k) => meta.get(k).signer && !meta.get(k).writable).length;
   const numRoUnsigned = keys.filter((k) => !meta.get(k).signer && !meta.get(k).writable).length;
+  return { keys, numSigners, numRoSigned, numRoUnsigned };
+}
+
+/**
+ * Compile a legacy message.
+ * instructions: [{ programId, keys: [{ pubkey, signer, writable }], data }]
+ */
+export function compileMessage({ feePayer, instructions, recentBlockhash }) {
+  const { keys, numSigners, numRoSigned, numRoUnsigned } = buildStaticKeys({ feePayer, instructions });
   const parts = [Buffer.from([numSigners, numRoSigned, numRoUnsigned]), compactU16(keys.length)];
   for (const k of keys) {
     const raw = b58decode(k);
@@ -134,10 +138,87 @@ export function compileMessage({ feePayer, instructions, recentBlockhash }) {
     const data = Buffer.from(ix.data || []);
     parts.push(compactU16(data.length), data);
   }
-  return { message: Buffer.concat(parts), signerKeys: keys.slice(0, numSigners) };
+  return { message: Buffer.concat(parts), signerKeys: keys.slice(0, numSigners), version: "legacy" };
 }
 
-/** Sign a compiled message with keypairs (by public key) and serialize the wire tx. */
+/**
+ * Compile a Solana v0 versioned message (prefix byte 0x80).
+ * Optional `addressLookupTables`: [{ accountKey, addresses: [pubkey, ...] }].
+ * Non-signer, non-program accounts present in a lookup table are resolved via
+ * the v0 addressTableLookups section; when no LUTs are passed, emits a valid
+ * v0 message with 0 lookup tables.
+ */
+export function compileV0Message({ feePayer, instructions, recentBlockhash, addressLookupTables = [] }) {
+  const programIds = new Set(instructions.map((ix) => ix.programId));
+  const signerSet = new Set([feePayer]);
+  const writableSet = new Set([feePayer]);
+  for (const ix of instructions) {
+    for (const k of ix.keys) {
+      if (k.signer) signerSet.add(k.pubkey);
+      if (k.writable) writableSet.add(k.pubkey);
+    }
+  }
+  // Resolve eligible non-signer, non-program accounts through lookup tables.
+  const lutMapped = new Set();
+  const lookups = [];
+  const lutWritableKeys = [];
+  const lutReadonlyKeys = [];
+  for (const lut of addressLookupTables) {
+    const wIdx = [], rIdx = [];
+    const addrMap = new Map((lut.addresses || []).map((a, i) => [a, i]));
+    for (const ix of instructions) {
+      for (const k of ix.keys) {
+        if (signerSet.has(k.pubkey) || programIds.has(k.pubkey) || lutMapped.has(k.pubkey)) continue;
+        if (!addrMap.has(k.pubkey)) continue;
+        lutMapped.add(k.pubkey);
+        if (writableSet.has(k.pubkey)) { wIdx.push(addrMap.get(k.pubkey)); lutWritableKeys.push(k.pubkey); }
+        else { rIdx.push(addrMap.get(k.pubkey)); lutReadonlyKeys.push(k.pubkey); }
+      }
+    }
+    if (wIdx.length || rIdx.length) {
+      lookups.push({ accountKey: lut.accountKey, writableIndexes: wIdx, readonlyIndexes: rIdx });
+    }
+  }
+
+  const { keys: staticKeys, numSigners, numRoSigned, numRoUnsigned } = buildStaticKeys({
+    feePayer, instructions, exclude: lutMapped,
+  });
+  const allKeys = [...staticKeys, ...lutWritableKeys, ...lutReadonlyKeys];
+  const indexOf = (pk) => {
+    const i = allKeys.indexOf(pk);
+    if (i < 0) throw new Error(`key missing from compiled table: ${pk}`);
+    return i;
+  };
+
+  const parts = [
+    Buffer.from([0x80]), // version 0 prefix (high bit set, version = 0)
+    Buffer.from([numSigners, numRoSigned, numRoUnsigned]),
+    compactU16(staticKeys.length),
+  ];
+  for (const k of staticKeys) {
+    const raw = b58decode(k);
+    if (raw.length !== 32) throw new Error(`bad pubkey ${k}`);
+    parts.push(raw);
+  }
+  parts.push(b58decode(recentBlockhash));
+  parts.push(compactU16(instructions.length));
+  for (const ix of instructions) {
+    parts.push(Buffer.from([indexOf(ix.programId)]));
+    parts.push(compactU16(ix.keys.length));
+    parts.push(Buffer.from(ix.keys.map((k) => indexOf(k.pubkey))));
+    const data = Buffer.from(ix.data || []);
+    parts.push(compactU16(data.length), data);
+  }
+  parts.push(compactU16(lookups.length));
+  for (const l of lookups) {
+    parts.push(b58decode(l.accountKey));
+    parts.push(compactU16(l.writableIndexes.length), Buffer.from(l.writableIndexes));
+    parts.push(compactU16(l.readonlyIndexes.length), Buffer.from(l.readonlyIndexes));
+  }
+  return { message: Buffer.concat(parts), signerKeys: staticKeys.slice(0, numSigners), version: 0 };
+}
+
+/** Sign a compiled message (legacy or v0) with keypairs (by public key) and serialize the wire tx. */
 export function signMessage({ message, signerKeys }, keypairs) {
   const byPub = new Map(keypairs.map((k) => [k.publicKey, k]));
   const sigs = signerKeys.map((pk) => {
@@ -168,10 +249,15 @@ export function ed25519VerifyIx({ publicKey, signature, message }) {
 export const LOCAL_RPC = [/^http:\/\/(127\.0\.0\.1|localhost):\d+\/?$/];
 export const DEVNET_RPC = [/^https:\/\/api\.devnet\.solana\.com\/?$/];
 
+export function assertAllowedRpc(url, { allowDevnet = process.env.KILN_ESCROW_ALLOW_DEVNET === "1" } = {}) {
+  const s = String(url);
+  if (LOCAL_RPC.some((re) => re.test(s))) return;
+  if (allowDevnet && DEVNET_RPC.some((re) => re.test(s))) return;
+  throw new Error(`refusing RPC: escrow tests and jobs run against a localhost validator only (never mainnet)`);
+}
+
 export function assertLocalRpc(url) {
-  if (!LOCAL_RPC.some((re) => re.test(String(url)))) {
-    throw new Error(`refusing RPC: escrow tests and jobs run against a localhost validator only (never mainnet)`);
-  }
+  return assertAllowedRpc(url, { allowDevnet: false });
 }
 
 export async function rpc(url, method, params = []) {
@@ -195,7 +281,11 @@ export async function latestBlockhash(url) {
 }
 
 export async function sendAndConfirm(url, transactionB64, { timeoutMs = 45_000 } = {}) {
-  const sig = await rpc(url, "sendTransaction", [transactionB64, { encoding: "base64", preflightCommitment: "confirmed" }]);
+  const sig = await rpc(url, "sendTransaction", [transactionB64, {
+    encoding: "base64",
+    preflightCommitment: "confirmed",
+    maxSupportedTransactionVersion: 0,
+  }]);
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const st = await rpc(url, "getSignatureStatuses", [[sig], { searchTransactionHistory: true }]);

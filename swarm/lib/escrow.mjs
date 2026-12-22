@@ -6,32 +6,38 @@
  *   payer opens + funds the job  -> worker accepts -> worker delivers the
  *   file with KILN agent transfer -> the receiver re-verifies the received
  *   bytes against the signed manifest -> only then does the receipt signer
- *   sign `kiln-escrow/1:receipt || job || manifest_id` -> submit_receipt
- *   (with an Ed25519 precompile instruction) -> release pays the worker.
+ *   sign `kiln-escrow/1:receipt || job || manifest_id` -> submit_receipt +
+ *   release in ONE atomic transaction when challenge_window == 0 (or
+ *   submit_receipt alone when challenge_window > 0, followed by permissionless
+ *   release after the window).
+ *   Dispute: payer may dispute while accepted or within challenge_window;
+ *   job.arbiter resolves to worker or back to payer.
  *   After the deadline without a receipt: refund_after_deadline.
  *
- * Local validator only. Mainnet is refused.
+ * Local validator by default; devnet only when explicitly opted in. Mainnet is
+ * always refused.
  */
 import { createHash } from "node:crypto";
 import { readFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { b58decode, signBytes } from "./transfer-identity.mjs";
+import { b58decode, b58encode, signBytes } from "./transfer-identity.mjs";
 import { writeFileAtomicSync } from "./state.mjs";
-import { manifestId as transferManifestId, canonicalJson } from "./transfer-manifest.mjs";
+import { manifestId as transferManifestId } from "./transfer-manifest.mjs";
 import {
   SYSTEM_PROGRAM, TOKEN_PROGRAM, ASSOCIATED_TOKEN_PROGRAM, INSTRUCTIONS_SYSVAR,
-  findProgramAddress, associatedTokenAddress, compileMessage, signMessage,
-  ed25519VerifyIx, assertLocalRpc, rpc, latestBlockhash, sendAndConfirm,
-  getAccountData, tokenBalance,
+  findProgramAddress, associatedTokenAddress, compileMessage, compileV0Message,
+  signMessage, ed25519VerifyIx, assertAllowedRpc, rpc, latestBlockhash,
+  sendAndConfirm, getAccountData, tokenBalance,
 } from "./escrow-tx.mjs";
 
 export const PROGRAM_ID = "B7SA2rcTVzLBkvxkpEDurjoikVgz59gaff5wKsR1Bzj6";
 export const RECEIPT_PREFIX = Buffer.from("kiln-escrow/1:receipt");
-export const STATUS = ["open", "accepted", "delivered", "released", "refunded", "cancelled"];
+export const STATUS = ["open", "accepted", "delivered", "released", "refunded", "cancelled", "disputed"];
 
 const DISC = {
   initialize: [175, 175, 109, 31, 13, 152, 155, 237],
   set_paused: [91, 60, 125, 192, 176, 225, 166, 218],
+  set_default_arbiter: [94, 66, 80, 29, 69, 147, 203, 112],
   open_job: [163, 204, 98, 140, 176, 150, 55, 123],
   bind_manifest: [202, 52, 7, 240, 184, 232, 197, 162],
   accept_job: [43, 201, 124, 1, 19, 189, 96, 10],
@@ -39,6 +45,8 @@ const DISC = {
   submit_receipt: [172, 84, 119, 35, 195, 154, 214, 176],
   release: [253, 249, 15, 206, 28, 127, 193, 241],
   refund_after_deadline: [175, 189, 26, 90, 209, 113, 41, 159],
+  dispute_job: [101, 104, 253, 231, 1, 139, 108, 100],
+  resolve_dispute: [231, 6, 202, 6, 96, 103, 12, 230],
 };
 
 const k = (pubkey, signer = false, writable = false) => ({ pubkey, signer, writable });
@@ -67,42 +75,45 @@ export function signReceipt(receiptSigner, job, manifestHex) {
 }
 
 export function decodeJob(data) {
-  if (!data || data.length < 8 + 194) throw new Error("job account too small");
+  if (!data || data.length < 8 + 242) throw new Error("job account too small");
   let o = 8;
-  const pk = () => { const v = data.subarray(o, o + 32); o += 32; return v; };
-  const { b58encode } = await_b58;
+  const pk = () => { const v = data.subarray(o, o + 32); o += 32; return b58encode(v); };
   const bump = data[o]; o += 1;
   const jobId = data.readBigUInt64LE(o); o += 8;
-  const payer = b58encode(pk());
-  const worker = b58encode(pk());
-  const receiptSigner = b58encode(pk());
-  const mint = b58encode(pk());
+  const payer = pk();
+  const worker = pk();
+  const receiptSigner = pk();
+  const arbiter = pk();
+  const mint = pk();
   const amount = data.readBigUInt64LE(o); o += 8;
-  const deadline = data.readBigInt64LE(o); o += 8;
-  const expected = data.subarray(o, o + 32).toString("hex"); o += 32;
-  const manifest = data.subarray(o, o + 32).toString("hex"); o += 32;
+  const deadline = Number(data.readBigInt64LE(o)); o += 8;
+  const challengeWindow = Number(data.readBigUInt64LE(o)); o += 8;
+  const expectedManifest = data.subarray(o, o + 32).toString("hex"); o += 32;
+  const manifestId = data.subarray(o, o + 32).toString("hex"); o += 32;
   const status = data[o]; o += 1;
-  const openedAt = data.readBigInt64LE(o);
+  const openedAt = Number(data.readBigInt64LE(o)); o += 8;
+  const deliveredAt = Number(data.readBigInt64LE(o)); o += 8;
   return {
-    bump, jobId: jobId.toString(), payer, worker, receiptSigner, mint,
-    amount: amount.toString(), deadline: Number(deadline),
-    expectedManifest: expected, manifestId: manifest,
-    status: STATUS[status] || `unknown(${status})`, openedAt: Number(openedAt),
+    bump, jobId: jobId.toString(), payer, worker, receiptSigner, arbiter, mint,
+    amount: amount.toString(), deadline, challengeWindow,
+    expectedManifest, manifestId,
+    status: STATUS[status] || `unknown(${status})`, openedAt, deliveredAt,
   };
 }
-import { b58encode as _b58encode } from "./transfer-identity.mjs";
-const await_b58 = { b58encode: _b58encode };
 
 export class EscrowClient {
-  constructor({ rpcUrl, programId = PROGRAM_ID }) {
-    assertLocalRpc(rpcUrl);
+  constructor({ rpcUrl = "http://127.0.0.1:8899", programId = PROGRAM_ID, version = 0, allowDevnet } = {}) {
+    assertAllowedRpc(rpcUrl, allowDevnet !== undefined ? { allowDevnet } : undefined);
     this.rpcUrl = rpcUrl;
     this.programId = programId;
+    this.version = version; // 0 (v0 versioned) or "legacy"
   }
 
-  async send(instructions, signers, feePayer) {
+  async send(instructions, signers, feePayer, { version = this.version, addressLookupTables = [] } = {}) {
     const recentBlockhash = await latestBlockhash(this.rpcUrl);
-    const compiled = compileMessage({ feePayer: feePayer || signers[0].publicKey, instructions, recentBlockhash });
+    const compiled = version === 0
+      ? compileV0Message({ feePayer: feePayer || signers[0].publicKey, instructions, recentBlockhash, addressLookupTables })
+      : compileMessage({ feePayer: feePayer || signers[0].publicKey, instructions, recentBlockhash });
     const signed = signMessage(compiled, signers);
     return sendAndConfirm(this.rpcUrl, signed.transaction);
   }
@@ -142,19 +153,28 @@ export class EscrowClient {
     return this.send([ix], [admin]);
   }
 
-  async openJob(payer, { jobId, worker, receiptSigner, mint, amount, deadline, expectedManifest = null, payerTokens }) {
+  async setDefaultArbiter(admin, arbiter) {
+    const ix = {
+      programId: this.programId,
+      keys: [k(admin.publicKey, true), k(configAddress(this.programId), false, true)],
+      data: Buffer.concat([Buffer.from(DISC.set_default_arbiter), b58decode(arbiter)]),
+    };
+    return this.send([ix], [admin]);
+  }
+
+  async openJob(payer, { jobId, worker, receiptSigner, arbiter = SYSTEM_PROGRAM, mint, amount, deadline, challengeWindow = 0, expectedManifest = null, payerTokens }) {
     const job = jobAddress(payer.publicKey, jobId, this.programId);
     const vault = associatedTokenAddress(job, mint);
     const ix = {
       programId: this.programId,
       keys: [
-        k(payer.publicKey, true, true), k(worker), k(receiptSigner), k(mint),
+        k(payer.publicKey, true, true), k(worker), k(receiptSigner), k(arbiter), k(mint),
         k(configAddress(this.programId)), k(job, false, true),
         k(payerTokens || associatedTokenAddress(payer.publicKey, mint), false, true), k(vault, false, true),
         k(TOKEN_PROGRAM), k(ASSOCIATED_TOKEN_PROGRAM), k(SYSTEM_PROGRAM),
       ],
       data: Buffer.concat([
-        Buffer.from(DISC.open_job), u64le(jobId), u64le(amount), i64le(deadline), manifestBytes(expectedManifest),
+        Buffer.from(DISC.open_job), u64le(jobId), u64le(amount), i64le(deadline), u64le(challengeWindow), manifestBytes(expectedManifest),
       ]),
     };
     const signature = await this.send([ix], [payer]);
@@ -179,20 +199,16 @@ export class EscrowClient {
     return this.send([ix], [worker]);
   }
 
-  async settleIx(name, job) {
-    const j = await this.getJob(job);
-    if (!j) throw new Error(`no such job ${job}`);
-    return { j, keys: null };
-  }
-
   async cancelBeforeAccept(payer, job, payerTokens) {
     const j = await this.getJob(job);
     if (!j) throw new Error(`no such job ${job}`);
+    const vault = associatedTokenAddress(job, j.mint);
     const ix = {
       programId: this.programId,
       keys: [
-        k(job, false, true), k(j.payer, false, true), k(j.mint), k(associatedTokenAddress(job, j.mint), false, true),
-        k(payerTokens || associatedTokenAddress(j.payer, j.mint), false, true), k(TOKEN_PROGRAM),
+        k(payer.publicKey, true, true), k(job, false, true), k(j.mint),
+        k(vault, false, true), k(payerTokens || associatedTokenAddress(j.payer, j.mint), false, true),
+        k(TOKEN_PROGRAM),
       ],
       data: Buffer.from(DISC.cancel_before_accept),
     };
@@ -202,49 +218,93 @@ export class EscrowClient {
   async refundAfterDeadline(feePayer, job) {
     const j = await this.getJob(job);
     if (!j) throw new Error(`no such job ${job}`);
+    const vault = associatedTokenAddress(job, j.mint);
     const ix = {
       programId: this.programId,
       keys: [
-        k(job, false, true), k(j.payer, false, true), k(j.mint), k(associatedTokenAddress(job, j.mint), false, true),
-        k(associatedTokenAddress(j.payer, j.mint), false, true), k(TOKEN_PROGRAM),
+        k(job, false, true), k(j.payer, false, true), k(j.mint),
+        k(vault, false, true), k(associatedTokenAddress(j.payer, j.mint), false, true),
+        k(TOKEN_PROGRAM),
       ],
       data: Buffer.from(DISC.refund_after_deadline),
     };
     return this.send([ix], [feePayer]);
   }
 
-  /** Submit a receipt signed by the job's receipt signer (precompile verifies it). */
-  async submitReceipt(feePayer, job, manifestHex, receiptSignature) {
-    const verify = ed25519VerifyIx({
-      publicKey: (await this.getJob(job)).receiptSigner,
+  _submitReceiptIxs(j, job, manifestHex, receiptSignature) {
+    const verifyIx = ed25519VerifyIx({
+      publicKey: j.receiptSigner,
       signature: receiptSignature,
       message: receiptMessage(job, manifestHex),
     });
-    const ix = {
+    const submitIx = {
       programId: this.programId,
       keys: [k(configAddress(this.programId)), k(job, false, true), k(INSTRUCTIONS_SYSVAR)],
       data: Buffer.concat([Buffer.from(DISC.submit_receipt), manifestBytes(manifestHex)]),
     };
-    return this.send([verify, ix], [feePayer]);
+    return [verifyIx, submitIx];
+  }
+
+  _releaseIx(j, job) {
+    const vault = associatedTokenAddress(job, j.mint);
+    return {
+      programId: this.programId,
+      keys: [
+        k(configAddress(this.programId)), k(job, false, true), k(j.payer, false, true), k(j.mint),
+        k(vault, false, true), k(associatedTokenAddress(j.worker, j.mint), false, true),
+        k(TOKEN_PROGRAM),
+      ],
+      data: Buffer.from(DISC.release),
+    };
+  }
+
+  async submitReceipt(feePayer, job, manifestHex, receiptSignature) {
+    const j = await this.getJob(job);
+    if (!j) throw new Error(`no such job ${job}`);
+    return this.send(this._submitReceiptIxs(j, job, manifestHex, receiptSignature), [feePayer]);
+  }
+
+  /** Atomic single-tx `[Ed25519Verify, submit_receipt, release]` (valid when challenge_window == 0). */
+  async submitReceiptAndRelease(feePayer, job, manifestHex, receiptSignature) {
+    const j = await this.getJob(job);
+    if (!j) throw new Error(`no such job ${job}`);
+    const ixs = [...this._submitReceiptIxs(j, job, manifestHex, receiptSignature), this._releaseIx(j, job)];
+    return this.send(ixs, [feePayer]);
   }
 
   async release(feePayer, job) {
     const j = await this.getJob(job);
     if (!j) throw new Error(`no such job ${job}`);
+    return this.send([this._releaseIx(j, job)], [feePayer]);
+  }
+
+  async disputeJob(payer, job) {
+    const ix = {
+      programId: this.programId,
+      keys: [k(payer.publicKey, true), k(job, false, true)],
+      data: Buffer.from(DISC.dispute_job),
+    };
+    return this.send([ix], [payer]);
+  }
+
+  async resolveDispute(arbiter, job, payWorker) {
+    const j = await this.getJob(job);
+    if (!j) throw new Error(`no such job ${job}`);
+    const vault = associatedTokenAddress(job, j.mint);
     const ix = {
       programId: this.programId,
       keys: [
-        k(configAddress(this.programId)), k(job, false, true), k(j.payer, false, true), k(j.mint),
-        k(associatedTokenAddress(job, j.mint), false, true),
-        k(associatedTokenAddress(j.worker, j.mint), false, true), k(TOKEN_PROGRAM),
+        k(arbiter.publicKey, true), k(job, false, true), k(j.payer, false, true), k(j.mint),
+        k(vault, false, true),
+        k(associatedTokenAddress(j.worker, j.mint), false, true),
+        k(associatedTokenAddress(j.payer, j.mint), false, true),
+        k(TOKEN_PROGRAM),
       ],
-      data: Buffer.from(DISC.release),
+      data: Buffer.concat([Buffer.from(DISC.resolve_dispute), Buffer.from([payWorker ? 1 : 0])]),
     };
-    return this.send([ix], [feePayer]);
+    return this.send([ix], [arbiter]);
   }
 }
-
-// ---- delivery verification (off-chain half of the receipt) ----
 
 /**
  * Re-verify a received file against the signed transfer manifest that was
@@ -265,19 +325,14 @@ export function verifyDelivery({ manifest, filePath }) {
   return { ok: true, manifestId: id };
 }
 
-// Same canonical JSON as transfer-manifest.mjs (sorted keys).
-function canonical(v) {
-  if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
-  if (v && typeof v === "object") {
-    return "{" + Object.keys(v).sort().map((key) => JSON.stringify(key) + ":" + canonical(v[key])).join(",") + "}";
-  }
-  return JSON.stringify(v);
-}
-
 /**
- * From a successful transfer to submit_receipt + release.
+ * From a successful transfer to receipt + release.
  * Verifies the delivery first; a tampered/mismatched file produces NO
  * signature and NO transaction, so the job cannot be released.
+ * When `release` is true and `job.challengeWindow === 0`, bundles
+ * `[Ed25519Verify, submit_receipt, release]` in a single atomic transaction.
+ * When `job.challengeWindow > 0`, submits the receipt only so the challenge
+ * window is honored; caller invokes `release` after the window.
  */
 export async function settleDelivery(client, { feePayer, job, manifest, filePath, receiptSigner, release = true }) {
   const v = verifyDelivery({ manifest, filePath });
@@ -291,10 +346,15 @@ export async function settleDelivery(client, { feePayer, job, manifest, filePath
     return { released: false, submitted: false, reason: "receipt signer key does not match the job", manifestId: v.manifestId };
   }
   const sig = signReceipt(receiptSigner, job, v.manifestId);
+  if (release && j.challengeWindow === 0) {
+    const txSig = await client.submitReceiptAndRelease(feePayer, job, v.manifestId, sig);
+    return { submitted: true, released: true, atomic: true, manifestId: v.manifestId, submitSig: txSig, releaseSig: txSig };
+  }
   const submitSig = await client.submitReceipt(feePayer, job, v.manifestId, sig);
-  let releaseSig = null;
-  if (release) releaseSig = await client.release(feePayer, job);
-  return { submitted: true, released: !!releaseSig, manifestId: v.manifestId, submitSig, releaseSig };
+  return {
+    submitted: true, released: false, atomic: false,
+    challengeWindow: j.challengeWindow, manifestId: v.manifestId, submitSig, releaseSig: null,
+  };
 }
 
 // ---- local job records (state dir) ----

@@ -71,11 +71,13 @@ export async function openEscrowJob(dir, body = {}) {
   const receiptSigner = String(body.receiptSigner || payer.publicKey);
   const mint = String(need(body, "mint"));
   const amount = BigInt(need(body, "amount"));
-  const o = await chainErr(() => c.openJob(payer, { jobId, worker, receiptSigner, mint, amount, deadline, expectedManifest: expected }));
+  const challengeWindow = Number(body.challengeWindow ?? 0);
+  const arbiter = body.arbiter ? String(body.arbiter) : undefined;
+  const o = await chainErr(() => c.openJob(payer, { jobId, worker, receiptSigner, ...(arbiter ? { arbiter } : {}), mint, amount, deadline, challengeWindow, expectedManifest: expected }));
   const rec = {
     id: "ej_" + jobId.toString(16).padStart(12, "0"),
     job: o.job, vault: o.vault, jobId: jobId.toString(),
-    payer: payer.publicKey, worker, receiptSigner, mint, amount: amount.toString(), deadline,
+    payer: payer.publicKey, worker, receiptSigner, arbiter: arbiter || null, challengeWindow, mint, amount: amount.toString(), deadline,
     expectedManifest: expected, rpc: c.rpcUrl, programId: c.programId,
     signatures: { open: o.signature }, createdAt: new Date().toISOString(),
   };
@@ -100,6 +102,11 @@ export async function escrowJobAction(dir, id, action, body = {}) {
     rec.signatures.refund = await chainErr(() => c.refundAfterDeadline(kp(dir, body.feePayerKeypair), rec.job));
   } else if (action === "release") {
     rec.signatures.release = await chainErr(() => c.release(kp(dir, body.feePayerKeypair), rec.job));
+  } else if (action === "dispute") {
+    rec.signatures.dispute = await chainErr(() => c.disputeJob(kp(dir, body.payerKeypair), rec.job));
+  } else if (action === "resolve") {
+    if (body.payWorker === undefined) throw new JobError(400, "missing payWorker (boolean)");
+    rec.signatures.resolve = await chainErr(() => c.resolveDispute(kp(dir, body.arbiterKeypair), rec.job, !!body.payWorker));
   } else if (action === "settle") {
     // After a transfer: verify the received file against the manifest, then
     // submit_receipt (receipt signer's signature) and release.

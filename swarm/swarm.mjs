@@ -557,7 +557,9 @@ async function cmdJobEscrow(args) {
     rpc: args.rpc, programId: args.program,
     payerKeypair: args["payer-keypair"], workerKeypair: args["worker-keypair"],
     receiptSignerKeypair: args["receipt-signer-keypair"], feePayerKeypair: args["fee-payer-keypair"],
-    adminKeypair: args["admin-keypair"],
+    adminKeypair: args["admin-keypair"], arbiterKeypair: args["arbiter-keypair"],
+    arbiter: args.arbiter, challengeWindow: args["challenge-window"],
+    payWorker: args["pay-worker"] !== undefined ? String(args["pay-worker"]) !== "false" : undefined,
     worker: args.worker, receiptSigner: args["receipt-signer"], mint: args.mint, amount: args.amount,
     jobId: args["job-id"], deadlineIn: args["deadline-in"], deadline: args.deadline,
     manifestId: args["manifest-id"], manifestFile: args.manifest, file: args.file,
@@ -574,14 +576,14 @@ async function cmdJobEscrow(args) {
     if (sub === "open") return out(await J.openEscrowJob(dir, body));
     if (sub === "list") return out(J.listEscrowJobs(dir).map((r) => ({ id: r.id, job: r.job, status: r.onchain?.status })));
     if (sub === "show") return out(await J.getEscrowJob(dir, id, body));
-    if (["bind", "accept", "settle", "release", "refund", "cancel"].includes(sub)) {
+    if (["bind", "accept", "settle", "release", "refund", "cancel", "dispute", "resolve"].includes(sub)) {
       if (!id) { console.error(`usage: job escrow ${sub} <record-id> ...`); process.exit(2); }
       const r = await J.escrowJobAction(dir, id, sub, body);
       out(r);
       if (sub === "settle" && !r.result?.submitted) process.exit(3);
       return;
     }
-    console.error("usage: job escrow <init|pause|unpause|open|bind|accept|settle|release|refund|cancel|show|list> [--rpc URL] ...");
+    console.error("usage: job escrow <init|pause|unpause|open|bind|accept|settle|release|refund|cancel|dispute|resolve|show|list> [--rpc URL] ...");
     process.exit(2);
   } catch (e) {
     console.error(`error: ${e.message}`);
