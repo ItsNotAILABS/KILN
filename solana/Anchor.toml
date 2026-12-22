@@ -1,0 +1,24 @@
+# KILN receipt-gated escrow. Run anchor commands from solana/.
+[toolchain]
+anchor_version = "0.30.1"
+solana_version = "1.18.26"
+
+[features]
+resolution = true
+skip-lint = false
+
+# LOCAL / TEST program id. The keypair is generated locally and git-ignored.
+# A production deployment MUST use a managed program keypair and a multisig
+# upgrade authority. UNAUDITED.
+[programs.localnet]
+kiln_escrow = "B7SA2rcTVzLBkvxkpEDurjoikVgz59gaff5wKsR1Bzj6"
+
+[provider]
+cluster = "localnet"
+wallet = "~/.config/solana/id.json"
+
+[workspace]
+members = ["programs/kiln-escrow"]
+
+[scripts]
+test = "node --test tests/*.test.mjs"

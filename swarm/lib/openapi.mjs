@@ -606,6 +606,18 @@ export function buildCapabilities() {
         mcpTools: [],
       },
       {
+        id: "escrow-jobs",
+        title: "Receipt-gated escrow jobs — open and fund a job, bind a manifest, accept, settle a verified delivery (submit_receipt + release), refund after the deadline, cancel before accept. Operator-only. Local validator only, never mainnet. See docs/KILN_ESCROW.md",
+        endpoints: [
+          "POST /v1/jobs",
+          "GET /v1/jobs",
+          "GET /v1/jobs/{id}",
+          "POST /v1/jobs/{id}/{action}",
+          "POST /v1/jobs/admin/{action}",
+        ],
+        mcpTools: [],
+      },
+      {
         id: "templates",
         title: "Creation templates — what a new repo is born with. POST /v1/repos accepts a template: a built-in license (MIT, Apache-2.0, GPL-3.0, BSD-3-Clause, none, or custom license text), a scaffold README, and a preset .gitignore (node/python) — all landing IN the initial commit. Accounts also save their OWN templates (license + flags + arbitrary files) and reference them by templateId at create time; inline fields override the saved template per-field, and a template's own files are never overwritten by scaffolding. Templates are per-account: another account's template id is a 404, never a borrow. The operator token has no account and cannot hold templates",
         endpoints: [
@@ -3088,6 +3100,19 @@ export function buildOpenApiDocument() {
             "401": errorResponse("Missing or invalid bearer token"),
           },
         },
+      },
+      "/v1/jobs": {
+        post: { operationId: "openEscrowJob", summary: "Open and fund a receipt-gated escrow job (local validator only).", responses: { "201": jsonResponse("Job record", { type: "object" }) } },
+        get: { operationId: "listEscrowJobs", summary: "List escrow job records.", responses: { "200": jsonResponse("Job list", { type: "object" }) } },
+      },
+      "/v1/jobs/{id}": {
+        get: { operationId: "getEscrowJob", summary: "Escrow job record with fresh on-chain state.", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }], responses: { "200": jsonResponse("Job record", { type: "object" }) } },
+      },
+      "/v1/jobs/{id}/{action}": {
+        post: { operationId: "escrowJobAction", summary: "bind | accept | settle | release | refund | cancel. settle verifies the received file against the manifest before submit_receipt; a mismatch returns 422 and nothing is submitted.", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }, { name: "action", in: "path", required: true, schema: { type: "string", enum: ["bind", "accept", "settle", "release", "refund", "cancel"] } }], responses: { "200": jsonResponse("Job record", { type: "object" }) } },
+      },
+      "/v1/jobs/admin/{action}": {
+        post: { operationId: "escrowAdminAction", summary: "init | pause (body paused:false unpauses). Admin key file supplied by the operator.", parameters: [{ name: "action", in: "path", required: true, schema: { type: "string", enum: ["init", "pause"] } }], responses: { "200": jsonResponse("Result", { type: "object" }) } },
       },
       "/v1/transfers": {
         post: {

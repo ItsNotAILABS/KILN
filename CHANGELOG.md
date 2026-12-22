@@ -3,6 +3,19 @@
 All notable changes to KILN, newest first. Swarm rounds are tagged on
 `main` when they close (see docs/PRODUCTION.md → Releases).
 
+## 2026-12-22 — Receipt-gated escrow for agent jobs (unaudited)
+
+- Anchor `kiln_escrow` program: open/fund a job into a PDA vault
+  (TransferChecked), bind a transfer manifest, accept, submit an ed25519
+  receipt verified through the Ed25519 precompile, release to the worker,
+  refund after the deadline, cancel before accept, admin pause.
+- Off-chain glue re-verifies the received file against the manifest before
+  signing or submitting a receipt. CLI `swarm.mjs job escrow ...` and
+  operator-only daemon routes `/v1/jobs`. Existing `job submit|list` unchanged.
+- Solidity `KilnEscrow` counterpart using secp256k1 receipts (the EVM has no
+  ed25519 precompile). Local chains only. See docs/KILN_ESCROW.md.
+- Includes PR #8 (agent transfer network) merged locally.
+
 ## 2026-11-26 — KILN L1 (SVM network extension, multi-chain adapters)
 
 - Architecture: [docs/KILN_L1.md](docs/KILN_L1.md). Solana is the settlement

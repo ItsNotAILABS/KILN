@@ -339,6 +339,7 @@
 import { createServer } from "node:http";
 import { handleVcomputerApi, handleHandoffPublic, handleHandoffUpgrade } from "./vcomputer-http.mjs";
 import { handleTransferApi } from "./transfer-http.mjs";
+import { handleEscrowJobsApi } from "./escrow-http.mjs";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
@@ -1716,6 +1717,9 @@ export function startApiServer(dir, cfg) {
 
       // ---- agent transfer: send/recv/relay/receipts (operator-only) ----
       if (await handleTransferApi(req, res, path, url, dir, { send, readBody })) return;
+
+      // ---- receipt-gated escrow jobs (operator-only) ----
+      if (await handleEscrowJobsApi(req, res, path, url, dir, { send, readBody })) return;
 
       // ---- compute: serverless functions ----
       if (req.method === "POST" && path === "/v1/compute/invoke") {

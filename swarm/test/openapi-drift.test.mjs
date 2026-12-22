@@ -172,6 +172,12 @@ const EXPECTED = [
   ["DELETE", "/v1/transfers/{id}"],
   ["GET", "/v1/transfers/{id}/receipt"],
   ["POST", "/v1/transfers/{id}/receipt"],
+  // receipt-gated escrow jobs
+  ["POST", "/v1/jobs"],
+  ["GET", "/v1/jobs"],
+  ["GET", "/v1/jobs/{id}"],
+  ["POST", "/v1/jobs/{id}/{action}"],
+  ["POST", "/v1/jobs/admin/{action}"],
   // promote
   ["POST", "/v1/promote"],
   // discovery (served by the documents themselves)

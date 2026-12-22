@@ -519,7 +519,7 @@ async function cmdNode(args) {
 
 // ---------------------------------------------------------------- job
 
-function cmdJob(args) {
+async function cmdJob(args) {
   const sub = args._[1];
   const dir = dirOf(args);
   ensureStateDir(dir);
@@ -542,7 +542,51 @@ function cmdJob(args) {
     for (const j of jobs) {
       console.log(`${j.id}  ${j.status.padEnd(8)} ${j.name}  node=${j.node ? j.node.slice(0, 8) + "…" : "-"}${j.summary ? `  ${j.summary.slice(0, 80)}` : ""}${j.error ? `  ERROR: ${j.error.slice(0, 80)}` : ""}`);
     }
-  } else { console.error("usage: job submit|list"); process.exit(2); }
+  } else if (sub === "escrow") {
+    await cmdJobEscrow(args);
+  } else { console.error("usage: job submit|list|escrow <init|pause|open|bind|accept|settle|release|refund|cancel|show|list>"); process.exit(2); }
+}
+
+// Receipt-gated escrow jobs (docs/KILN_ESCROW.md). Local validator only.
+async function cmdJobEscrow(args) {
+  const sub = args._[2];
+  const dir = dirOf(args);
+  ensureStateDir(dir);
+  const J = await import("./lib/escrow-jobs.mjs");
+  const body = {
+    rpc: args.rpc, programId: args.program,
+    payerKeypair: args["payer-keypair"], workerKeypair: args["worker-keypair"],
+    receiptSignerKeypair: args["receipt-signer-keypair"], feePayerKeypair: args["fee-payer-keypair"],
+    adminKeypair: args["admin-keypair"],
+    worker: args.worker, receiptSigner: args["receipt-signer"], mint: args.mint, amount: args.amount,
+    jobId: args["job-id"], deadlineIn: args["deadline-in"], deadline: args.deadline,
+    manifestId: args["manifest-id"], manifestFile: args.manifest, file: args.file,
+    paused: args.paused === undefined ? undefined : String(args.paused) !== "false",
+    release: args["no-release"] ? false : true,
+  };
+  for (const key of Object.keys(body)) if (body[key] === undefined) delete body[key];
+  const id = args._[3];
+  const out = (v) => console.log(JSON.stringify(v, (_, x) => (typeof x === "bigint" ? x.toString() : x), 2));
+  try {
+    if (sub === "init") return out(await J.initEscrow(dir, body));
+    if (sub === "pause") return out(await J.setEscrowPaused(dir, { ...body, paused: body.paused !== false }));
+    if (sub === "unpause") return out(await J.setEscrowPaused(dir, { ...body, paused: false }));
+    if (sub === "open") return out(await J.openEscrowJob(dir, body));
+    if (sub === "list") return out(J.listEscrowJobs(dir).map((r) => ({ id: r.id, job: r.job, status: r.onchain?.status })));
+    if (sub === "show") return out(await J.getEscrowJob(dir, id, body));
+    if (["bind", "accept", "settle", "release", "refund", "cancel"].includes(sub)) {
+      if (!id) { console.error(`usage: job escrow ${sub} <record-id> ...`); process.exit(2); }
+      const r = await J.escrowJobAction(dir, id, sub, body);
+      out(r);
+      if (sub === "settle" && !r.result?.submitted) process.exit(3);
+      return;
+    }
+    console.error("usage: job escrow <init|pause|unpause|open|bind|accept|settle|release|refund|cancel|show|list> [--rpc URL] ...");
+    process.exit(2);
+  } catch (e) {
+    console.error(`error: ${e.message}`);
+    process.exit(1);
+  }
 }
 
 // ---------------------------------------------------------------- receipts
@@ -1409,7 +1453,7 @@ try {
   else if (cmd === "daemon") await cmdDaemon(args);
   else if (cmd === "doctor") await cmdDoctor(args);
   else if (cmd === "node") await cmdNode(args);
-  else if (cmd === "job") cmdJob(args);
+  else if (cmd === "job") await cmdJob(args);
   else if (cmd === "compute") await cmdCompute(args);
   else if (cmd === "vc") await cmdVc(args);
   else if (cmd === "receipts") cmdReceipts(args);
