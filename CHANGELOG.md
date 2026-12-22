@@ -3,6 +3,19 @@
 All notable changes to KILN, newest first. Swarm rounds are tagged on
 `main` when they close (see docs/PRODUCTION.md → Releases).
 
+## 2026-12-22 — Receipt-gated escrow for agent jobs (unaudited)
+
+- Anchor `kiln_escrow` program: open/fund a job into a PDA vault
+  (TransferChecked), bind a transfer manifest, accept, submit an ed25519
+  receipt verified through the Ed25519 precompile, release to the worker,
+  refund after the deadline, cancel before accept, admin pause.
+- Off-chain glue re-verifies the received file against the manifest before
+  signing or submitting a receipt. CLI `swarm.mjs job escrow ...` and
+  operator-only daemon routes `/v1/jobs`. Existing `job submit|list` unchanged.
+- Solidity `KilnEscrow` counterpart using secp256k1 receipts (the EVM has no
+  ed25519 precompile). Local chains only. See docs/KILN_ESCROW.md.
+- Includes PR #8 (agent transfer network) merged locally.
+
 ## 2026-11-26 — KILN L1 (SVM network extension, multi-chain adapters)
 
 - Architecture: [docs/KILN_L1.md](docs/KILN_L1.md). Solana is the settlement
@@ -22,6 +35,32 @@ All notable changes to KILN, newest first. Swarm rounds are tagged on
   read-only probe (chain id and block number only) when
   `KILN_ETH_RPC_URL` is set. Cloudflare Web3 gateways are supported.
 
+
+## 2026-11-26 — Agent transfer network
+
+- QUIC ships as an **opt-in** transport (`--transport quic`,
+  `KILN_QUIC_DIR` or `@matrixai/quic`). Tuned loopback probes (32 MiB,
+  2026-11-26, same box): **41.4 MiB/s** with 1 stream and 1 MiB writes;
+  15–20 MiB/s with many streams. TCP + AES-256-GCM stays the default
+  (385.9 MiB/s on a 1 GiB send, median of 5, 2026-11-25). Untuned QUIC
+  had been 1.3–1.6 MiB/s. Application-level X25519 + AEAD still runs on
+  every stream.
+- Blind transfer relay (`swarm.mjs transfer relay` / `startRelay`):
+  pairs by token, splices encrypted frames, never sees plaintext.
+  Rendezvous + TCP hole-punch with automatic relay fallback
+  (`--rendezvous`, `--force-relay`). Real NAT namespaces were not
+  available on this host (`ip netns` denied); fallback is tested by
+  simulating a failed punch.
+- Multi-receiver Turbine-style tree (`sendTree`, `swarm.mjs transfer
+  tree`): fan-out with origin-signed hop grants, each hop
+  hash-verifies then forwards, every receiver is byte-exact. Compared
+  against N unicast sends in `test/transfer-tree.test.mjs`.
+- Live Memo receipts: `confirmMemoReceipt` / `submitAndConfirmMemoReceipt`
+  against `solana-test-validator` (and a reported, non-fatal devnet
+  faucet attempt). Mainnet remains refused.
+- Daemon HTTP: operator-only `POST|GET|DELETE /v1/transfers` and
+  `GET|POST /v1/transfers/{id}/receipt` (OpenAPI + capabilities +
+  `SwarmClient`). Encryption stays on by default.
 
 ## 2026-11-25 — Agent transfer encryption
 
